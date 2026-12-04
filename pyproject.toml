@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rageofmages"
+version = "0.1.0"
+description = "Tools for Rage of Mages"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy",
+    "Pillow>=10.1",
+]
+
+[project.scripts]
+rageofmages-render = "rageofmages.render:main"
+
+[tool.setuptools.packages.find]
+include = ["rageofmages", "rageofmages.*"]
+namespaces = false
