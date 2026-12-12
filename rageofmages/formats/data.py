@@ -1,7 +1,11 @@
-"""Read item and spell tables in the original Rage of Mages `data.bin`."""
+"""Read item, spell, and unit tables in the original Rage of Mages `data.bin`."""
 
 import dataclasses
 import struct
+import typing
+
+
+Chapter = typing.Literal["mystery", "necromancer"]
 
 
 @dataclasses.dataclass(frozen=True)
@@ -28,6 +32,24 @@ class SpellEntry(TableEntry):
 
 
 @dataclasses.dataclass(frozen=True)
+class MonsterEntry:
+    server_id: int
+    class_id: int
+    grade: int
+
+
+@dataclasses.dataclass(frozen=True)
+class NpcEntry:
+    name: str
+    server_id: int
+    class_id: int
+    face: int
+    female: bool
+    equipment: tuple[str, ...]
+    is_mage: bool = False
+
+
+@dataclasses.dataclass(frozen=True)
 class ItemTables:
     classes: tuple[TableEntry, ...]
     materials: tuple[TableEntry, ...]
@@ -37,6 +59,8 @@ class ItemTables:
     weapons: tuple[EquipmentEntry, ...]
     magic_items: tuple[MagicItemEntry, ...]
     spells: tuple[SpellEntry, ...]
+    npcs: tuple[NpcEntry, ...] = ()
+    monsters: tuple[MonsterEntry, ...] = ()
 
 
 class _ArchiveReader:
@@ -112,23 +136,53 @@ class _ArchiveReader:
             for _ in range(1, self._uint(4))
         )
 
-    def skip_table(self, trailing_strings: int) -> None:
+    def skip_buildings(self) -> None:
         self.string_array()
         for _ in range(1, self._uint(4)):
             self._string()
             self._read(self._count() * 4)
-            for _ in range(trailing_strings):
-                self._string()
+
+    def read_monsters(self, chapter: Chapter) -> tuple[MonsterEntry, ...]:
+        self.string_array()
+        monsters = []
+        value_count = 62 if chapter == "necromancer" else 55
+        for _ in range(1, self._uint(4)):
+            name, values = self._string(), self._read_values()
+            self._string()
+            self._string()
+            expected = value_count if name else 0
+            if len(values) != expected:
+                raise ValueError(f"Invalid {chapter} monster {name!r}: expected {expected} values, got {len(values)}")
+            if name and chapter == "necromancer":
+                monsters.append(MonsterEntry(values[55], values[29], values[30]))
+        return tuple(monsters)
+
+    def read_npcs(self) -> tuple[NpcEntry, ...]:
+        self.string_array()
+        npcs = []
+        for _ in range(1, self._uint(4)):
+            name, values = self._string(), self._read_values()
+            equipment = tuple(self._string() for _ in range(10))
+            expected = 26 if name else 0
+            if len(values) != expected:
+                raise ValueError(f"Invalid NPC {name!r}: expected {expected} values, got {len(values)}")
+            if name:
+                # The serialized server ID is independent of the NPC's row number.
+                is_mage = 0 < (values[5] & 0xffff) < 0x8000
+                npcs.append(NpcEntry(name, values[24], values[16], values[17], values[18] == 1, equipment, is_mage))
+        return tuple(npcs)
 
     def read_spells(self) -> tuple[SpellEntry, ...]:
         return tuple(SpellEntry(self._string(), self._read_values(), self._string()) for _ in range(1, self._uint(4)))
 
 
-def read_item_tables(data: bytes, *, encoding: str = "cp1252") -> ItemTables:
-    """Read item and spell tables in `data.bin`.
+def read_item_tables(data: bytes, *, chapter: Chapter, encoding: str = "cp1252") -> ItemTables:
+    """Read item, spell, and unit tables in `data.bin`.
 
     Equipment, magic item, and spell tuples start with game entry 1 because entry 0 is not serialized.
     """
+    if chapter not in ("mystery", "necromancer"):
+        raise ValueError(f"Unknown chapter {chapter!r}")
     reader = _ArchiveReader(data, encoding)
     reader.string_array()
     classes = reader.read_shapes()
@@ -141,9 +195,9 @@ def read_item_tables(data: bytes, *, encoding: str = "cp1252") -> ItemTables:
     weapons = reader.read_equipment(len(classes))
     reader.string_array()
     magic_items = reader.read_magic_items()
-    reader.skip_table(trailing_strings=2)  # Monsters
-    reader.skip_table(trailing_strings=10)  # NPCs
-    reader.skip_table(trailing_strings=0)  # Buildings
+    monsters = reader.read_monsters(chapter)
+    npcs = reader.read_npcs()
+    reader.skip_buildings()
     reader.string_array()
     spells = reader.read_spells()
-    return ItemTables(classes, materials, effects, armors, shields, weapons, magic_items, spells)
+    return ItemTables(classes, materials, effects, armors, shields, weapons, magic_items, spells, npcs, monsters)

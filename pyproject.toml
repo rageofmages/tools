@@ -14,7 +14,8 @@ dependencies = [
 ]
 
 [project.scripts]
-rageofmages-render = "rageofmages.render:main"
+maprender = "rageofmages.maprender:main"
+framerender = "rageofmages.framerender:main"
 
 [tool.setuptools.packages.find]
 include = ["rageofmages", "rageofmages.*"]

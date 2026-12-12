@@ -12,20 +12,47 @@ import rageofmages.formats.sprite256
 
 
 @dataclasses.dataclass(frozen=True)
+class ObjectShadowFrame:
+    image: PIL.Image.Image
+    anchor_x: int
+    anchor_y: int
+    pivot_y: int
+
+
+ObjectShadows = tuple[ObjectShadowFrame | None, ObjectShadowFrame | None]
+
+
+@dataclasses.dataclass(frozen=True)
 class ObjectSprite:
     anchor_x: int
     anchor_y: int
     frames: tuple[PIL.Image.Image, ...]
     animation_ends: tuple[int, ...]
     animation_frames: tuple[int, ...]
+    secondary_frames: tuple[PIL.Image.Image, ...] = dataclasses.field(default=(), repr=False)
+    _shadow_frames: tuple[ObjectShadows, ...] = dataclasses.field(default=(), repr=False)
 
     @property
     def period(self) -> int:
         return self.animation_ends[-1]
 
-    def frame_at(self, tick: int) -> PIL.Image.Image:
+    def _frame_index_at(self, tick: int) -> int:
         frame = bisect.bisect_right(self.animation_ends, tick % self.period)
-        return self.frames[self.animation_frames[frame]]
+        return self.animation_frames[frame]
+
+    def frame_at(self, tick: int) -> PIL.Image.Image:
+        return self.frames[self._frame_index_at(tick)]
+
+    def secondary_at(self, tick: int) -> PIL.Image.Image | None:
+        if self.secondary_frames:
+            return self.secondary_frames[self._frame_index_at(tick)]
+        return None
+
+    def shadow_at(self, tick: int) -> ObjectShadows:
+        """Return the unpadded primary and secondary shadow frames."""
+        if self._shadow_frames:
+            return self._shadow_frames[self._frame_index_at(tick)]
+        return None, None
 
 
 def _align_frames(
@@ -43,6 +70,34 @@ def _align_frames(
         image.paste(frame, (x - left, y - top))
         aligned.append(image)
     return center_x - left, center_y - top, tuple(aligned)
+
+
+def _shadow_pairs(
+    primary: list[PIL.Image.Image],
+    secondary: list[PIL.Image.Image],
+    first_primary: PIL.Image.Image,
+    first_secondary: PIL.Image.Image | None,
+    offset_x: int,
+    offset_y: int,
+) -> tuple[ObjectShadows, ...]:
+    primary_x = offset_x + first_primary.width // 2
+    primary_y = offset_y + first_primary.height // 2
+    pairs = []
+    for index, image in enumerate(primary):
+        # The sheet's first frame sets each origin. Both shears start from the selected primary frame's intercept.
+        intercept = offset_y - image.height // 2
+        primary_shadow = ObjectShadowFrame(image, primary_x, primary_y, image.height + intercept)
+        secondary_shadow = None
+        if first_secondary is not None:
+            blend = secondary[index]
+            secondary_shadow = ObjectShadowFrame(
+                blend,
+                offset_x + first_secondary.width // 2,
+                offset_y + first_secondary.height // 2,
+                blend.height + intercept,
+            )
+        pairs.append((primary_shadow, secondary_shadow))
+    return tuple(pairs)
 
 
 def _object_definitions(
@@ -70,37 +125,53 @@ def load_object_sprites(
         return {}
     registry = rageofmages.formats.reg.read_registry(graphics.read("objects/objects.reg"))
     definitions = _object_definitions(registry)
-    sheets: dict[int, list[PIL.Image.Image]] = {}
+    sheets: dict[int, tuple[list[PIL.Image.Image], list[PIL.Image.Image]]] = {}
+
+    def read_sheet(file_index: int) -> tuple[list[PIL.Image.Image], list[PIL.Image.Image]]:
+        if file_index not in sheets:
+            filename = str(registry[f"files/file{file_index}"]).replace("\\", "/").lower()
+            path = f"objects/{filename}"
+            if f"{path}.256" in graphics.members:
+                sheets[file_index] = rageofmages.formats.sprite256.read_sheet(graphics, path)
+            else:
+                sheets[file_index] = ([], [])
+        return sheets[file_index]
+
     sprites = {}
     for class_id in sorted(class_ids & definitions.keys()):
         definition = definitions[class_id]
-        file_index = int(definition["file"])
-        if file_index not in sheets:
-            filename = str(registry[f"files/file{file_index}"]).replace("\\", "/").lower()
-            member = f"objects/{filename}.256"
-            if member not in graphics.members:
-                continue
-            sheets[file_index] = rageofmages.formats.sprite256.read_frames(graphics.read(member))
+        sheet, blend_sheet = read_sheet(int(definition["file"]))
+        if not sheet:
+            continue
         durations = definition.get("animationtime", ())
         frame_indexes = definition.get("animationframe", ())
         if not isinstance(durations, tuple) or not isinstance(frame_indexes, tuple):
             raise ValueError(f"Object {class_id} has invalid animation arrays")
         steps = [(duration, frame) for duration, frame in zip(durations, frame_indexes) if duration > 0]
+        # Some static objects report several phases but only use a single frame.
         if not steps:
             steps = [(1, 0)]
         start = int(definition["index"])
         end = start + max(frame for _, frame in steps) + 1
-        sheet = sheets[file_index]
         if start < 0 or end > len(sheet) or any(frame < 0 for _, frame in steps):
             raise ValueError(f"Object {class_id} animation frame is outside its sprite sheet")
-        # Some static objects report several Phases but only use a single frame.
-        anchor_x, anchor_y, frames = _align_frames(
-            sheet[start:end],
-            int(definition["width"]),
-            int(definition["height"]),
-            int(definition["centerx"]),
-            int(definition["centery"]),
+        primary = sheet[start:end]
+        secondary = blend_sheet[start:end]
+        width, height = int(definition["width"]), int(definition["height"])
+        center_x, center_y = int(definition["centerx"]), int(definition["centery"])
+        offset_x, offset_y = center_x - width // 2, center_y - height // 2
+        anchor_x, anchor_y, aligned = _align_frames(primary + secondary, width, height, center_x, center_y)
+        shadow_frames = _shadow_pairs(
+            primary, secondary, sheet[0], blend_sheet[0] if blend_sheet else None, offset_x, offset_y
         )
         ends = tuple(itertools.accumulate(duration for duration, _ in steps))
-        sprites[class_id] = ObjectSprite(anchor_x, anchor_y, frames, ends, tuple(frame for _, frame in steps))
+        sprites[class_id] = ObjectSprite(
+            anchor_x,
+            anchor_y,
+            aligned[: len(primary)],
+            ends,
+            tuple(frame for _, frame in steps),
+            secondary_frames=aligned[len(primary) :],
+            _shadow_frames=shadow_frames,
+        )
     return sprites

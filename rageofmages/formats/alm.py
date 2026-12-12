@@ -1,19 +1,27 @@
 """Read terrain and placements from original Rage of Mages `.alm` files."""
 
+import collections.abc
 import dataclasses
 import pathlib
 import struct
+
+import rageofmages.formats.res
 
 
 MAP_HEADER = struct.Struct("<4s4I")
 SECTION_HEADER = struct.Struct("<5I")
 STRUCTURE_RECORD = struct.Struct("<iiIHIH")
+PLAYER_RECORD = struct.Struct("<I72x")
 UNIT_PREFIX = struct.Struct("<iih")
+NECROMANCER_UNIT_RECORD = struct.Struct("<iih2xI4xih10xhhH6x")
 SACK_HEADER = struct.Struct("<Iiii")
 SACK_ITEM = struct.Struct("<IHI")
 ITEM_EXTENSION_HEADER = struct.Struct("<ii5HI")
 ITEM_MODIFIER = struct.Struct("<HI")
 FIRST_GAME_MAP_VERSION = 0x3de
+NECROMANCER_MAP_VERSIONS = (1300, 1600)
+NECROMANCER_NPC_FLAG = 0x10
+VARIABLE_STRUCTURE_FLAG = 0x01000000
 UNIT_COUNT_OFFSET = 36
 SACK_COUNT_OFFSET = 44
 FIXED_POINT_SCALE = 256
@@ -35,6 +43,11 @@ class AlmMap:
     heights: bytes
     sections: tuple[Section, ...]
     version: int = FIRST_GAME_MAP_VERSION
+    _member_data: bytes | None = dataclasses.field(default=None, compare=False, repr=False)
+
+    @property
+    def is_necromancer(self) -> bool:
+        return self.version in NECROMANCER_MAP_VERSIONS
 
     def tile_at(self, x: int, y: int) -> int:
         return self.tiles[y * self.width + x]
@@ -44,9 +57,13 @@ class AlmMap:
         if section is None:
             return None
 
-        with self.path.open("rb") as source:
-            source.seek(section.payload_offset)
-            data = source.read(section.size)
+        if self._member_data is None:
+            with self.path.open("rb") as source:
+                source.seek(section.payload_offset)
+                data = source.read(section.size)
+        else:
+            start = section.payload_offset
+            data = self._member_data[start : start + section.size]
         if len(data) != section.size:
             raise ValueError(f"Truncated map section {kind} in {self.path}")
         return data
@@ -68,6 +85,7 @@ class MapStructure:
     owner: int
     object_id: int
     size_override: tuple[int, int] | None = None
+    position_fixed: tuple[int, int] | None = dataclasses.field(default=None, compare=False, repr=False)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -78,6 +96,9 @@ class MapUnit:
     unit_id: int
     owner: int
     raw: bytes
+    initial_hp: int = -1
+    server_id: int | None = None
+    is_npc: bool = False
 
     @property
     def x(self) -> float:
@@ -86,6 +107,18 @@ class MapUnit:
     @property
     def y(self) -> float:
         return self.y_fixed / FIXED_POINT_SCALE
+
+    @property
+    def grade(self) -> int:
+        if self.server_id is not None:
+            return struct.unpack_from("<h", self.raw, UNIT_PREFIX.size)[0]
+        return self.raw[10]
+
+    @property
+    def scenario_npc_id(self) -> int | None:
+        if self.server_id is None and self.class_id < 26 and struct.unpack_from("<I", self.raw, 12)[0] & 1:
+            return self.grade
+        return None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -142,7 +175,18 @@ class MapSack:
 
 
 def read_alm(path: pathlib.Path) -> AlmMap:
-    data = path.read_bytes()
+    return _parse_alm(path, path.read_bytes())
+
+
+def read_alm_member(archive: rageofmages.formats.res.ResourceArchive, name: str) -> AlmMap:
+    """Read an `.alm` member directly from a resource archive."""
+    name = name.replace("\\", "/")
+    data = archive.read(name.lower())
+    map_data = _parse_alm(pathlib.Path(name), data)
+    return dataclasses.replace(map_data, _member_data=data)
+
+
+def _parse_alm(path: pathlib.Path, data: bytes) -> AlmMap:
     if len(data) < MAP_HEADER.size:
         raise ValueError(f"Truncated map header in {path}")
     magic, header_size, _, section_count, version = MAP_HEADER.unpack_from(data)
@@ -151,12 +195,17 @@ def read_alm(path: pathlib.Path) -> AlmMap:
 
     sections = []
     offset = header_size
+    is_necromancer = version in NECROMANCER_MAP_VERSIONS
+    section_markers = (5, 7) if is_necromancer else (7,)
     for _ in range(section_count):
         if offset + SECTION_HEADER.size > len(data):
             raise ValueError(f"Truncated map section at {offset:#x} in {path}")
         marker, size_of_header, size, kind, _ = SECTION_HEADER.unpack_from(data, offset)
         payload_offset = offset + size_of_header
-        if marker != 7 or size_of_header != SECTION_HEADER.size or payload_offset + size > len(data):
+        if is_necromancer and kind == 0:
+            # The stored length omits four of Necromancer's added metadata words.
+            size += 16
+        if marker not in section_markers or size_of_header != SECTION_HEADER.size or payload_offset + size > len(data):
             raise ValueError(f"Invalid map section at {offset:#x} in {path}")
         sections.append(Section(kind, size, payload_offset))
         offset = payload_offset + size
@@ -204,13 +253,33 @@ def read_structures(map_data: AlmMap) -> list[MapStructure]:
         x, y, class_id, health, owner, object_id = STRUCTURE_RECORD.unpack_from(data, offset)
         offset += STRUCTURE_RECORD.size
         size_override = None
-        if class_id == 33:
+        if class_id == 33 or (map_data.is_necromancer and class_id & VARIABLE_STRUCTURE_FLAG):
             if offset + 8 > len(data):
                 raise ValueError(f"Truncated variable structure size in {map_data.path}")
+            class_id = 33
             size_override = struct.unpack_from("<II", data, offset)
             offset += 8
-        structures.append(MapStructure(x >> 8, y >> 8, class_id, health, owner, object_id, size_override))
+        structures.append(MapStructure(x >> 8, y >> 8, class_id, health, owner, object_id, size_override, (x, y)))
     return structures
+
+
+def _has_stripped_addon_sections(map_data: AlmMap) -> bool:
+    # Nival's stripped RoM1 add-ons contain only metadata, terrain, heights, and scenery.
+    section_types = tuple(section.type for section in map_data.sections)
+    return map_data.version == FIRST_GAME_MAP_VERSION and section_types == (0, 1, 2, 3)
+
+
+def read_player_palettes(map_data: AlmMap) -> dict[int, int]:
+    """Read the section 5 palette indices by one-based player ID."""
+    data = map_data.read_section(5)
+    if data is None:
+        return {}
+    if len(data) % PLAYER_RECORD.size:
+        raise ValueError(f"Invalid player section size in {map_data.path}")
+    return {
+        player_id: palette
+        for player_id, (palette,) in enumerate(PLAYER_RECORD.iter_unpack(data), start=1)
+    }
 
 
 def read_units(map_data: AlmMap) -> list[MapUnit]:
@@ -225,10 +294,17 @@ def read_units(map_data: AlmMap) -> list[MapUnit]:
     (count,) = struct.unpack_from("<I", metadata, UNIT_COUNT_OFFSET)
     if not count and not data:
         return []
-    if map_data.version > FIRST_GAME_MAP_VERSION:
+    if map_data.version > FIRST_GAME_MAP_VERSION and not map_data.is_necromancer:
         raise ValueError(f"Unsupported unit record version {map_data.version} in {map_data.path}")
     if data is None:
+        # The stripped add-ons are technically invalid as full maps: their metadata still
+        # counts units whose placement section was removed. Render the data they supply.
+        if _has_stripped_addon_sections(map_data):
+            return []
         raise ValueError(f"Missing unit section in {map_data.path}")
+
+    if map_data.is_necromancer:
+        return _read_necromancer_units(map_data, data, count)
 
     # Versions 951, 985, and 987 each introduced additional fields.
     record_size = 61
@@ -248,37 +324,62 @@ def read_units(map_data: AlmMap) -> list[MapUnit]:
         record = data[offset : offset + record_size]
         x, y, class_id = UNIT_PREFIX.unpack_from(record)
         (owner,) = struct.unpack_from("<i", record, owner_offset)
+        (initial_hp,) = struct.unpack_from("<h", record, owner_offset + 12)
         (unit_id,) = struct.unpack_from("<H", record, record_size - 6)
-        units.append(MapUnit(x, y, class_id, unit_id, owner, record))
+        units.append(MapUnit(x, y, class_id, unit_id, owner, record, initial_hp))
     return units
 
 
-def read_sacks(map_data: AlmMap) -> list[MapSack]:
-    """Read section 8 ground sacks and merge sacks on the same tile."""
+def _read_necromancer_units(map_data: AlmMap, data: bytes, count: int) -> list[MapUnit]:
+    record_size = NECROMANCER_UNIT_RECORD.size
+    if len(data) != count * record_size:
+        raise ValueError(f"Invalid unit section size in {map_data.path}")
+
+    units = []
+    for offset in range(0, len(data), record_size):
+        record = data[offset : offset + record_size]
+        x, y, class_id, flags, server_id, owner, initial_hp, max_hp, unit_id = NECROMANCER_UNIT_RECORD.unpack(record)
+        is_npc = bool(flags & NECROMANCER_NPC_FLAG)
+        if is_npc and initial_hp == max_hp:
+            initial_hp = -1
+        units.append(MapUnit(x, y, class_id, unit_id, owner, record, initial_hp, server_id, is_npc))
+    return units
+
+
+def _read_sack_records(
+    map_data: AlmMap, units: list[MapUnit] | None
+) -> collections.abc.Iterator[tuple[int, MapSack]]:
     data = map_data.read_section(8)
     metadata = map_data.read_section(0)
     if metadata is None or len(metadata) < SACK_COUNT_OFFSET + 4:
         if not data:
-            return []
+            return
         raise ValueError(f"Missing sack count in {map_data.path}")
 
     (count,) = struct.unpack_from("<I", metadata, SACK_COUNT_OFFSET)
     if not count and not data:
-        return []
-    if map_data.version > FIRST_GAME_MAP_VERSION:
+        return
+    if map_data.version > FIRST_GAME_MAP_VERSION and not map_data.is_necromancer:
         raise ValueError(f"Unsupported sack record version {map_data.version} in {map_data.path}")
     if data is None:
+        # Quest and Twins have the same invalid metadata for sacks: a count but no section.
+        if _has_stripped_addon_sections(map_data):
+            return
         raise ValueError(f"Missing sack section in {map_data.path}")
 
     # The unit section can replace the sack's original owner tag.
-    inventory_offset = 24 if map_data.version >= 987 else 20
+    inventory_offset = 20
+    if map_data.is_necromancer:
+        inventory_offset = 28
+    elif map_data.version >= 987:
+        inventory_offset = 24
     owners = {
-        struct.unpack_from("<I", unit.raw, inventory_offset)[0]: unit.unit_id for unit in read_units(map_data)
+        struct.unpack_from("<I", unit.raw, inventory_offset)[0]: unit.unit_id
+        for unit in (read_units(map_data) if units is None else units)
     }
 
     has_gold = map_data.version >= 989
     header_size = SACK_HEADER.size + 4 * has_gold
-    sacks: dict[tuple[int, int], MapSack] = {}
     offset = 0
     for sack_id in range(1, count + 1):
         if offset + header_size > len(data):
@@ -290,22 +391,41 @@ def read_sacks(map_data: AlmMap) -> list[MapSack]:
         if end > len(data):
             raise ValueError(f"Truncated sack items in {map_data.path}")
 
-        if not owners.get(sack_id, owner):
-            items = tuple(MapSackItem(*item) for item in SACK_ITEM.iter_unpack(data[offset:end]))
-            # The game places each ground sack at the center of its tile.
-            tile = (x >> 8 & 0xff, y >> 8 & 0xff)
-            existing = sacks.get(tile)
-            if existing is None:
-                center_x = tile[0] * FIXED_POINT_SCALE + FIXED_POINT_SCALE // 2
-                center_y = tile[1] * FIXED_POINT_SCALE + FIXED_POINT_SCALE // 2
-                sacks[tile] = MapSack(center_x, center_y, sack_id, items, gold)
-            else:
-                sacks[tile] = dataclasses.replace(existing, items=existing.items + items, gold=existing.gold + gold)
+        items = tuple(MapSackItem(*item) for item in SACK_ITEM.iter_unpack(data[offset:end]))
+        yield owners.get(sack_id, owner), MapSack(x, y, sack_id, items, gold)
         offset = end
 
     if offset != len(data):
         raise ValueError(f"Unexpected data after the last sack in {map_data.path}")
+
+
+def read_sacks(map_data: AlmMap, *, units: list[MapUnit] | None = None) -> list[MapSack]:
+    """Read section 8 ground sacks and merge sacks on the same tile."""
+    sacks: dict[tuple[int, int], MapSack] = {}
+    for owner, sack in _read_sack_records(map_data, units):
+        if owner:
+            continue
+        # The game places each ground sack at the center of its tile.
+        tile = (sack.x_fixed >> 8 & 0xff, sack.y_fixed >> 8 & 0xff)
+        existing = sacks.get(tile)
+        if existing is None:
+            center_x = tile[0] * FIXED_POINT_SCALE + FIXED_POINT_SCALE // 2
+            center_y = tile[1] * FIXED_POINT_SCALE + FIXED_POINT_SCALE // 2
+            sacks[tile] = dataclasses.replace(sack, x_fixed=center_x, y_fixed=center_y)
+        else:
+            sacks[tile] = dataclasses.replace(
+                existing, items=existing.items + sack.items, gold=existing.gold + sack.gold
+            )
     return list(sacks.values())
+
+
+def read_unit_equipment(map_data: AlmMap, units: list[MapUnit]) -> dict[int, list[int]]:
+    """Read the item codes marked as equipped in unit inventories."""
+    equipment: dict[int, list[int]] = {}
+    for owner, sack in _read_sack_records(map_data, units):
+        if owner:
+            equipment.setdefault(owner, []).extend(item.code for item in sack.items if item.flags)
+    return equipment
 
 
 def read_item_extensions(map_data: AlmMap) -> dict[int, MapItemExtension]:
@@ -313,7 +433,7 @@ def read_item_extensions(map_data: AlmMap) -> dict[int, MapItemExtension]:
     data = map_data.read_section(9)
     if data is None:
         return {}
-    if map_data.version > FIRST_GAME_MAP_VERSION:
+    if map_data.version > FIRST_GAME_MAP_VERSION and not map_data.is_necromancer:
         raise ValueError(f"Unsupported item extension version {map_data.version} in {map_data.path}")
     if len(data) < 4:
         raise ValueError(f"Truncated item extension count in {map_data.path}")

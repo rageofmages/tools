@@ -13,6 +13,7 @@ class SackSprite:
     image: PIL.Image.Image
     anchor_x: int
     anchor_y: int
+    secondary: PIL.Image.Image | None = None
 
 
 def frame_for_value(value: int) -> int:
@@ -25,6 +26,6 @@ def load_sack_sprite(graphics: rageofmages.formats.res.ResourceArchive, frame: i
     if frame < 0:
         raise ValueError("Sack frame cannot be negative")
     frame = min(frame, 5)
-    frames = rageofmages.formats.sprite256.read_frames(graphics.read("backpack/sprites.256"), frame + 1)
+    frames, secondary = rageofmages.formats.sprite256.read_sheet(graphics, "backpack/sprites", frame + 1)
     base = frames[0]
-    return SackSprite(frames[frame], base.width // 2, base.height // 2 + 4)
+    return SackSprite(frames[frame], base.width // 2, base.height // 2 + 4, secondary[frame] if secondary else None)

@@ -6,7 +6,9 @@ import rageofmages.formats.alm
 import rageofmages.formats.data
 
 
-MAX_EQUIPMENT_VALUE = 9_999_999
+MYSTERY_MAX_EQUIPMENT_VALUE = 9_999_999
+NECROMANCER_MAX_EQUIPMENT_VALUE = 19_999_999
+FIXED_PRICE_EFFECT = 1
 CAST_SPELL_EFFECT = 41
 
 
@@ -32,6 +34,8 @@ def _magic_value(
     tables: rageofmages.formats.data.ItemTables,
     code: int,
     extension: rageofmages.formats.alm.MapItemExtension | None,
+    *,
+    necromancer: bool,
 ) -> int:
     magic_id = code & 0xff
     if not 1 <= magic_id <= len(tables.magic_items):
@@ -42,7 +46,8 @@ def _magic_value(
         return _spell_value(tables, spell_id, 21) if spell_id else 0
 
     price = _signed_dword(int(magic_item.values[0]))
-    if extension is not None and spell_id and magic_item.name.startswith("Scroll"):
+    # Necromancer prices each scroll directly from its own data.bin row.
+    if not necromancer and extension is not None and spell_id and magic_item.name.startswith("Scroll"):
         spell_value = _spell_value(tables, spell_id, 20)
         spell_price = int(_spell_price_multiplier(extension.spell_level) * spell_value / 50.0)
         return spell_price or price
@@ -83,13 +88,15 @@ def item_value(
     tables: rageofmages.formats.data.ItemTables,
     code: int,
     extension: rageofmages.formats.alm.MapItemExtension | None = None,
+    *,
+    necromancer: bool = False,
 ) -> int:
     """Return the item's game price with any applicable map effects."""
     if extension is not None and not extension.applies_to_sack_item:
         extension = None
     category = (code >> 8) & 0x0f
     if category == 0x0e:
-        return _magic_value(tables, code, extension)
+        return _magic_value(tables, code, extension, necromancer=necromancer)
     if not 1 <= category <= 0x0d:
         return 0
     if category == 1:
@@ -107,5 +114,10 @@ def item_value(
     shape_price = _signed_dword(int(shapes[shape_id - 1].values[2]))
     price = int(shape_price * material.values[2] * item_class.values[2] + 0.5)
     if extension is not None:
+        if necromancer:
+            for modifier in extension.modifiers:
+                if modifier.effect_id == FIXED_PRICE_EFFECT:
+                    return _signed_dword(modifier.value)
         price += _equipment_extension_value(tables, category, extension)
-    return min(MAX_EQUIPMENT_VALUE, price)
+    limit = NECROMANCER_MAX_EQUIPMENT_VALUE if necromancer else MYSTERY_MAX_EQUIPMENT_VALUE
+    return min(limit, price)
